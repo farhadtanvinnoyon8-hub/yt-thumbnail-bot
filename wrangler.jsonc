@@ -1,0 +1,11 @@
+{
+  "name": "yt-thumbnail-info-bot",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "kv_namespaces": [
+    {
+      "binding": "BOT_KV",
+      "id": "YOUR_KV_NAMESPACE_ID"
+    }
+  ]
+}
