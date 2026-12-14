@@ -1,20 +1,22 @@
 // ============================================================
-// YouTube Thumbnail & Video Info Bot (Cloudflare Workers + KV)
+// YouTube Thumbnail, Channel Branding & Video Info Bot v2.0
+// Hosted on Cloudflare Workers + KV (BOT_KV)
 // Features:
 // 1. Auto Video ID extraction (Normal, Shorts, Live, Embed, youtu.be)
 // 2. Instant Thumbnail Photo + Colored Inline Buttons (primary, success, danger)
 // 3. 4 Quality Options: 4K/HD, HQ, Medium, Direct Link
-// 4. Ready-to-copy Caption + Tags & Description Extractor
-// 5. Dynamic Force-Join Channel (Set/Toggle/Remove inside Bot)
-// 6. Dynamic Custom Channel Footer (Set/Toggle inside Bot)
-// 7. Admin Panel (/admin): Total Users, Broadcast, Force-Join, Footer
+// 4. Ready-to-copy Caption + Hashtag, Tags & Description Extractor
+// 5. YouTube Channel Logo & Banner Extractor (@handle / channel URL)
+// 6. Inline Mode Support (@YourBot <youtube-link>)
+// 7. Dynamic Force-Join Channel & Custom Footer (Set/Toggle inside Bot)
+// 8. Admin Panel (/admin): Total Users, Text/Photo Broadcast, Force-Join, Footer
 // ============================================================
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
-    // 1. Webhook Setup Endpoint
+    // 1. Webhook Setup Endpoint (includes inline_query)
     if (url.pathname === "/setup") {
       if (!env.BOT_TOKEN) {
         return new Response("❌ BOT_TOKEN environment variable is missing!", { status: 400 });
@@ -25,7 +27,7 @@ export default {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           url: webhookUrl,
-          allowed_updates: ["message", "callback_query"]
+          allowed_updates: ["message", "callback_query", "inline_query"]
         })
       });
       const tgData = await tgRes.json();
@@ -36,7 +38,9 @@ export default {
 
     // 2. Health Check
     if (url.pathname === "/" && request.method === "GET") {
-      return new Response("✅ YouTube Thumbnail & Video Info Bot is running 24/7!", { status: 200 });
+      return new Response("✅ YouTube Thumbnail & Channel Info Bot v2.0 is running 24/7!", {
+        status: 200
+      });
     }
 
     // 3. Telegram Webhook Handler
@@ -142,7 +146,7 @@ async function checkForceJoin(env, userId, settings) {
   }
 }
 
-function getForceJoinKeyboard(settings, pendingVideoId = "") {
+function getForceJoinKeyboard(settings, pendingPayload = "") {
   let joinUrl = settings.forceJoinLink;
   if (!joinUrl && settings.forceJoinChat.startsWith("@")) {
     joinUrl = `https://t.me/${settings.forceJoinChat.slice(1)}`;
@@ -160,14 +164,14 @@ function getForceJoinKeyboard(settings, pendingVideoId = "") {
   rows.push([
     {
       text: "✅ Try Again",
-      callback_data: pendingVideoId ? `verify:${pendingVideoId}` : "verify:start",
+      callback_data: pendingPayload ? `verify:${pendingPayload}` : "verify:start",
       style: "success"
     }
   ]);
   return { inline_keyboard: rows };
 }
 
-// -------------------- YouTube Extractors --------------------
+// -------------------- YouTube Video & Channel Extractors --------------------
 function extractYouTubeId(text) {
   if (!text) return null;
   const patterns = [
@@ -179,6 +183,20 @@ function extractYouTubeId(text) {
     if (match && match[1]) return match[1];
   }
   return null;
+}
+
+function extractYouTubeChannelUrl(text) {
+  if (!text) return null;
+  const match = text.match(
+    /(https?:\/\/(?:www\.|m\.)?youtube\.com\/(?:@[a-zA-Z0-9_.-]+|channel\/[a-zA-Z0-9_-]+|c\/[a-zA-Z0-9_.-]+|user\/[a-zA-Z0-9_.-]+))/i
+  );
+  return match ? match[1] : null;
+}
+
+function extractHashtags(text = "") {
+  if (!text) return [];
+  const matches = text.match(/#[\p{L}\p{N}_]+/gu) || [];
+  return [...new Set(matches)];
 }
 
 async function fetchYouTubeInfo(videoId) {
@@ -205,7 +223,7 @@ async function fetchYouTubeInfo(videoId) {
     const pageRes = await fetch(watchUrl, {
       headers: {
         "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
         "Accept-Language": "en-US,en;q=0.9"
       }
     });
@@ -226,7 +244,49 @@ async function fetchYouTubeInfo(videoId) {
     }
   } catch (e) {}
 
-  return { videoId, watchUrl, title, author, authorUrl, description, tags };
+  const hashtags = extractHashtags(description);
+  return { videoId, watchUrl, title, author, authorUrl, description, tags, hashtags };
+}
+
+async function fetchChannelBranding(channelUrl) {
+  try {
+    const res = await fetch(channelUrl, {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9"
+      }
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+
+    let name = "YouTube Channel";
+    let logoUrl = "";
+    let bannerUrl = "";
+
+    const ogTitle = html.match(/<meta property="og:title" content="([^"]+)"/i);
+    if (ogTitle && ogTitle[1]) name = ogTitle[1];
+
+    const ogImage = html.match(/<meta property="og:image" content="([^"]+)"/i);
+    if (ogImage && ogImage[1]) {
+      logoUrl = ogImage[1].replace(/=s\d+-c-k-c0x00ffffff-no-rj.*/, "=s800-c-k-c0x00ffffff-no-rj");
+    }
+
+    const bannerMatch = html.match(/"banner":\{"thumbnails":\[(.*?)\]\}/s);
+    if (bannerMatch && bannerMatch[1]) {
+      const urls = [...bannerMatch[1].matchAll(/"url":"(https:[^"]+)"/g)].map((m) =>
+        m[1].replace(/\\u0026/g, "&")
+      );
+      if (urls.length > 0) {
+        bannerUrl = urls[urls.length - 1];
+      }
+    }
+
+    if (!logoUrl && !bannerUrl) return null;
+    return { name, channelUrl, logoUrl, bannerUrl };
+  } catch (e) {
+    return null;
+  }
 }
 
 function buildVideoCaption(info, settings) {
@@ -275,7 +335,7 @@ function getThumbnailKeyboard(videoId) {
       ],
       [
         {
-          text: "🏷 Tags & Description",
+          text: "🏷 Hashtags, Tags & Info",
           callback_data: `meta:${videoId}`,
           style: "danger"
         }
@@ -286,30 +346,114 @@ function getThumbnailKeyboard(videoId) {
 
 // -------------------- Main Update Router --------------------
 async function handleUpdate(update, env) {
-  if (update.message) {
+  if (update.inline_query) {
+    await handleInlineQuery(update.inline_query, env);
+  } else if (update.message) {
     await handleMessage(update.message, env);
   } else if (update.callback_query) {
     await handleCallback(update.callback_query, env);
   }
 }
 
+// -------------------- Inline Mode Handler --------------------
+async function handleInlineQuery(iq, env) {
+  const query = (iq.query || "").trim();
+  await registerUser(env, iq.from);
+  const settings = await getSettings(env);
+
+  const videoId = extractYouTubeId(query);
+  if (!videoId) {
+    await tg(env, "answerInlineQuery", {
+      inline_query_id: iq.id,
+      results: [
+        {
+          type: "article",
+          id: "help_inline",
+          title: "🎬 যেকোনো YouTube ভিডিওর লিংক পেস্ট করুন",
+          description: "উদাহরণ: @YourBot https://youtu.be/dQw4w9WgXcQ",
+          input_message_content: {
+            message_text:
+              "🎬 যেকোনো চ্যাটে বটের ইউজারনেম লিখে পাশে একটি YouTube ভিডিও লিংক পেস্ট করলে সাথে সাথে HD থাম্বনেইল ও ক্যাপশন চলে আসবে!"
+          }
+        }
+      ],
+      cache_time: 5
+    });
+    return;
+  }
+
+  const info = await fetchYouTubeInfo(videoId);
+  const caption = buildVideoCaption(info, settings);
+  const maxThumb = `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`;
+  const hqThumb = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+  const results = [
+    {
+      type: "photo",
+      id: `hd_${videoId}`,
+      photo_url: maxThumb,
+      thumb_url: hqThumb,
+      title: `🖼 4K/HD: ${info.title}`,
+      description: `📺 ${info.author}`,
+      caption: caption,
+      parse_mode: "HTML",
+      reply_markup: {
+        inline_keyboard: [
+          [
+            {
+              text: "🌐 Open HD Thumbnail",
+              url: maxThumb,
+              style: "primary"
+            },
+            {
+              text: "▶️ Watch on YouTube",
+              url: info.watchUrl,
+              style: "danger"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      type: "article",
+      id: `cap_${videoId}`,
+      title: `📝 কপি-রেডি পোস্ট ক্যাপশন: ${info.title}`,
+      description: `📺 ${info.author} • ট্যাপ করলে শুধু ক্যাপশন ও লিংক যাবে`,
+      thumb_url: hqThumb,
+      input_message_content: {
+        message_text: caption,
+        parse_mode: "HTML"
+      }
+    }
+  ];
+
+  await tg(env, "answerInlineQuery", {
+    inline_query_id: iq.id,
+    results: results,
+    cache_time: 10
+  });
+}
+
+// -------------------- Message Handler --------------------
 async function handleMessage(msg, env) {
   const chatId = msg.chat.id;
   const userId = msg.from?.id;
-  const text = (msg.text || "").trim();
+  const text = (msg.text || msg.caption || "").trim();
   const isAdmin = String(userId) === String(env.ADMIN_ID);
 
   await registerUser(env, msg.from);
   const settings = await getSettings(env);
 
-  if (isAdmin && text && !text.startsWith("/")) {
+  // Check Admin Multi-Step Input States (Supports Text & Photo for Broadcast)
+  if (isAdmin && !text.startsWith("/")) {
     const adminState = await env.BOT_KV.get(`state:${userId}`);
     if (adminState) {
-      await handleAdminStateInput(env, chatId, userId, text, adminState, settings);
+      await handleAdminStateInput(env, chatId, userId, msg, adminState, settings);
       return;
     }
   }
 
+  // /start command
   if (text.startsWith("/start")) {
     await env.BOT_KV.delete(`state:${userId}`);
     const joined = await checkForceJoin(env, userId, settings);
@@ -325,20 +469,33 @@ async function handleMessage(msg, env) {
 
     const welcomeText =
       `👋 <b>স্বাগতম, ${escapeHtml(msg.from.first_name || "বন্ধু")}!</b>\n\n` +
-      `যেকোনো <b>YouTube ভিডিও, Shorts বা Live</b> লিংক এখানে পাঠান। আমি সাথে সাথে:\n` +
+      `যেকোনো <b>YouTube ভিডিও, Shorts, Live বা Channel</b> লিংক এখানে পাঠান। আমি সাথে সাথে:\n` +
       `• 🖼 <b>4K / HD, HQ ও Medium</b> থাম্বনেইল\n` +
       `• 📝 <b>কপি-রেডি পোস্ট ক্যাপশন</b>\n` +
-      `• 🏷 <b>ভিডিওর গোপন Tags ও Description</b> দিয়ে দেব!\n\n` +
-      `👇 শুরু করতে এখনই একটি YouTube লিংক পেস্ট করুন:`;
+      `• 🏷 <b>ভিডিওর Hashtags, Tags ও Description</b>\n` +
+      `• 🎨 <b>যেকোনো চ্যানেলের Logo ও Banner</b> দিয়ে দেব!\n\n` +
+      `💡 <i>টিপস: যেকোনো চ্যাটে বটের ইউজারনেম লিখে পাশে YouTube লিংক দিলেও (Inline Mode) কাজ করবে!</i>`;
 
     await tg(env, "sendMessage", {
       chat_id: chatId,
       text: welcomeText,
-      parse_mode: "HTML"
+      parse_mode: "HTML",
+      reply_markup: {
+        inline_keyboard: [
+          [
+            {
+              text: "⚡ Try Inline Mode",
+              switch_inline_query_current_chat: "https://youtu.be/dQw4w9WgXcQ",
+              style: "primary"
+            }
+          ]
+        ]
+      }
     });
     return;
   }
 
+  // /admin command
   if (text === "/admin") {
     if (!isAdmin) {
       await tg(env, "sendMessage", {
@@ -352,6 +509,7 @@ async function handleMessage(msg, env) {
     return;
   }
 
+  // 1. Check if message contains a YouTube Video link
   const videoId = extractYouTubeId(text);
   if (videoId) {
     const joined = await checkForceJoin(env, userId, settings);
@@ -360,7 +518,7 @@ async function handleMessage(msg, env) {
         chat_id: chatId,
         text: "⚠️ <b>থাম্বনেইল ও ভিডিও তথ্য পেতে প্রথমে আমাদের চ্যানেলে জয়েন করুন!</b>\n\nজয়েন করে নিচের <b>Try Again</b> বাটনে চাপ দিন।",
         parse_mode: "HTML",
-        reply_markup: getForceJoinKeyboard(settings, videoId)
+        reply_markup: getForceJoinKeyboard(settings, `v_${videoId}`)
       });
       return;
     }
@@ -369,9 +527,30 @@ async function handleMessage(msg, env) {
     return;
   }
 
+  // 2. Check if message contains a YouTube Channel link
+  const channelUrl = extractYouTubeChannelUrl(text);
+  if (channelUrl) {
+    const joined = await checkForceJoin(env, userId, settings);
+    if (!joined) {
+      await tg(env, "sendMessage", {
+        chat_id: chatId,
+        text: "⚠️ <b>চ্যানেলের Logo ও Banner পেতে প্রথমে আমাদের চ্যানেলে জয়েন করুন!</b>\n\nজয়েন করে নিচের <b>Try Again</b> বাটনে চাপ দিন।",
+        parse_mode: "HTML",
+        reply_markup: getForceJoinKeyboard(settings, "start")
+      });
+      return;
+    }
+
+    await processAndSendChannel(env, chatId, channelUrl, settings);
+    return;
+  }
+
+  // Fallback for unknown text
   await tg(env, "sendMessage", {
     chat_id: chatId,
-    text: "🔗 অনুগ্রহ করে একটি সঠিক <b>YouTube লিংক</b> পাঠান (যেমন: <code>https://youtu.be/...</code> বা Shorts লিংক)।",
+    text:
+      "🔗 অনুগ্রহ করে একটি সঠিক <b>YouTube ভিডিও</b> অথবা <b>YouTube চ্যানেল</b> লিংক পাঠান।\n\n" +
+      "উদাহরণ:\n• <code>https://youtu.be/...</code>\n• <code>https://youtube.com/@MrBeast</code>",
     parse_mode: "HTML"
   });
 }
@@ -415,6 +594,63 @@ async function processAndSendVideo(env, chatId, videoId, settings) {
   }
 }
 
+async function processAndSendChannel(env, chatId, channelUrl, settings) {
+  const waitMsg = await tg(env, "sendMessage", {
+    chat_id: chatId,
+    text: "⏳ চ্যানেলের Logo ও Banner খোঁজা হচ্ছে..."
+  });
+
+  const ch = await fetchChannelBranding(channelUrl);
+
+  if (waitMsg?.result?.message_id) {
+    await tg(env, "deleteMessage", {
+      chat_id: chatId,
+      message_id: waitMsg.result.message_id
+    });
+  }
+
+  if (!ch) {
+    await tg(env, "sendMessage", {
+      chat_id: chatId,
+      text: "❌ দুঃখিত, এই চ্যানেলের Logo বা Banner খুঁজে পাওয়া যায়নি। লিংকটি সঠিক কিনা যাচাই করুন।"
+    });
+    return;
+  }
+
+  const footerStr =
+    settings.footerEnabled && settings.footerText ? `\n\n${escapeHtml(settings.footerText)}` : "";
+
+  const buttons = [];
+  if (ch.logoUrl) {
+    buttons.push([{ text: "🖼 Download HD Logo", url: ch.logoUrl, style: "primary" }]);
+  }
+  if (ch.bannerUrl) {
+    buttons.push([{ text: "🎨 Download HD Banner", url: ch.bannerUrl, style: "success" }]);
+  }
+
+  if (ch.logoUrl) {
+    await tg(env, "sendPhoto", {
+      chat_id: chatId,
+      photo: ch.logoUrl,
+      caption:
+        `📺 <b>Channel:</b> ${escapeHtml(ch.name)}\n` +
+        `🔗 <a href="${escapeHtml(ch.channelUrl)}">Open YouTube Channel</a>\n` +
+        `✅ নিচের বাটন থেকে <b>HD Logo</b> ও <b>Banner</b> সরাসরি সেভ করুন:${footerStr}`,
+      parse_mode: "HTML",
+      reply_markup: { inline_keyboard: buttons }
+    });
+  }
+
+  if (ch.bannerUrl) {
+    await tg(env, "sendPhoto", {
+      chat_id: chatId,
+      photo: ch.bannerUrl,
+      caption: `🎨 <b>${escapeHtml(ch.name)}</b> — Channel Cover Banner${footerStr}`,
+      parse_mode: "HTML"
+    });
+  }
+}
+
 // -------------------- Callback Query Handler --------------------
 async function handleCallback(cb, env) {
   const chatId = cb.message.chat.id;
@@ -424,8 +660,9 @@ async function handleCallback(cb, env) {
   const isAdmin = String(userId) === String(env.ADMIN_ID);
   const settings = await getSettings(env);
 
+  // 1. Force Join Verify Button
   if (data.startsWith("verify:")) {
-    const pendingVideoId = data.split(":")[1];
+    const payload = data.split(":")[1];
     const joined = await checkForceJoin(env, userId, settings);
     if (!joined) {
       await tg(env, "answerCallbackQuery", {
@@ -442,17 +679,19 @@ async function handleCallback(cb, env) {
     });
     await tg(env, "deleteMessage", { chat_id: chatId, message_id: messageId });
 
-    if (pendingVideoId && pendingVideoId !== "start") {
-      await processAndSendVideo(env, chatId, pendingVideoId, settings);
+    if (payload && payload.startsWith("v_")) {
+      const videoId = payload.slice(2);
+      await processAndSendVideo(env, chatId, videoId, settings);
     } else {
       await tg(env, "sendMessage", {
         chat_id: chatId,
-        text: "✅ ধন্যবাদ! এখন যেকোনো YouTube লিংক পাঠান।"
+        text: "✅ ধন্যবাদ! এখন যেকোনো YouTube ভিডিও বা চ্যানেল লিংক পাঠান।"
       });
     }
     return;
   }
 
+  // 2. Quality Thumbnail Switcher
   if (data.startsWith("q:")) {
     const [, quality, videoId] = data.split(":");
     const qualityLabels = {
@@ -486,24 +725,33 @@ async function handleCallback(cb, env) {
     return;
   }
 
+  // 3. Hashtags, Tags & Description Extractor
   if (data.startsWith("meta:")) {
     const videoId = data.split(":")[1];
     await tg(env, "answerCallbackQuery", {
       callback_query_id: cb.id,
-      text: "🏷 ট্যাগ ও ডেসক্রিপশন আনা হচ্ছে..."
+      text: "🏷 হ্যাশট্যাগ, ট্যাগ ও ডেসক্রিপশন আনা হচ্ছে..."
     });
 
     const info = await fetchYouTubeInfo(videoId);
+
+    const hashtagsStr =
+      info.hashtags && info.hashtags.length > 0
+        ? info.hashtags.join(" ")
+        : "এই ভিডিওতে কোনো #hashtag পাওয়া যায়নি।";
+
     const tagsStr =
       info.tags && info.tags.length > 0
         ? info.tags.slice(0, 35).join(", ")
         : "এই ভিডিওতে কোনো পাবলিক ট্যাগ পাওয়া যায়নি।";
 
     let descStr = info.description
-      ? info.description.slice(0, 1200) + (info.description.length > 1200 ? "..." : "")
+      ? info.description.slice(0, 1000) + (info.description.length > 1000 ? "..." : "")
       : "কোনো ডেসক্রিপশন পাওয়া যায়নি।";
 
     let metaMsg =
+      `#️⃣ <b>Hashtags (ট্যাপ করে কপি করুন):</b>\n` +
+      `<code>${escapeHtml(hashtagsStr)}</code>\n\n` +
       `🏷 <b>Video Tags (ট্যাপ করে কপি করুন):</b>\n` +
       `<code>${escapeHtml(tagsStr)}</code>\n\n` +
       `📄 <b>Description:</b>\n` +
@@ -521,6 +769,7 @@ async function handleCallback(cb, env) {
     return;
   }
 
+  // 4. Admin Panel Callbacks
   if (data.startsWith("adm:")) {
     if (!isAdmin) {
       await tg(env, "answerCallbackQuery", {
@@ -577,8 +826,9 @@ async function handleCallback(cb, env) {
       await tg(env, "sendMessage", {
         chat_id: chatId,
         text:
-          "📣 <b>Broadcast মেসেজ পাঠান:</b>\n\n" +
-          "আপনি যে মেসেজটি সব ইউজারকে পাঠাতে চান তা এখন লিখুন (HTML ফরম্যাট সাপোর্ট করে)।\n\nবাতিল করতে /admin লিখুন।",
+          "📣 <b>Broadcast মেসেজ বা ফটো পাঠান:</b>\n\n" +
+          "• শুধু টেক্সট পাঠাতে চাইলে মেসেজ লিখুন।\n" +
+          "• <b>ফটোসহ Broadcast</b> পাঠাতে চাইলে একটি ছবি সিলেক্ট করে নিচে ক্যাপশন লিখে পাঠান।\n\nবাতিল করতে /admin লিখুন।",
         parse_mode: "HTML"
       });
     }
@@ -594,7 +844,7 @@ async function sendAdminPanel(env, chatId, settings, editMessageId = null) {
   const footerPreview = settings.footerText || "নেই";
 
   const panelText =
-    `🛠 <b>Admin Control Panel</b>\n\n` +
+    `🛠 <b>Admin Control Panel (v2.0)</b>\n\n` +
     `👥 <b>মোট ইউজার:</b> <code>${totalUsers}</code> জন\n` +
     `📢 <b>Force-Join:</b> ${fjStatus} (<code>${escapeHtml(fjChannel)}</code>)\n` +
     `🏷 <b>Custom Footer:</b> ${footerStatus}\n` +
@@ -630,7 +880,7 @@ async function sendAdminPanel(env, chatId, settings, editMessageId = null) {
       ],
       [
         {
-          text: "📣 Send Broadcast",
+          text: "📣 Broadcast (Text / Photo)",
           callback_data: "adm:broadcast",
           style: "primary"
         },
@@ -661,10 +911,12 @@ async function sendAdminPanel(env, chatId, settings, editMessageId = null) {
   }
 }
 
-async function handleAdminStateInput(env, chatId, userId, text, state, settings) {
+async function handleAdminStateInput(env, chatId, userId, msg, state, settings) {
   await env.BOT_KV.delete(`state:${userId}`);
+  const text = (msg.text || msg.caption || "").trim();
 
   if (state === "WAIT_FJ_CHANNEL") {
+    if (!text) return;
     if (text.includes("|")) {
       const [idPart, linkPart] = text.split("|").map((s) => s.trim());
       settings.forceJoinChat = idPart;
@@ -686,6 +938,7 @@ async function handleAdminStateInput(env, chatId, userId, text, state, settings)
   }
 
   if (state === "WAIT_FOOTER_TEXT") {
+    if (!text) return;
     settings.footerText = text;
     settings.footerEnabled = true;
     await saveSettings(env, settings);
@@ -701,20 +954,35 @@ async function handleAdminStateInput(env, chatId, userId, text, state, settings)
 
   if (state === "WAIT_BROADCAST") {
     const userIds = await getAllUserIds(env);
+    const hasPhoto = Array.isArray(msg.photo) && msg.photo.length > 0;
+    const photoFileId = hasPhoto ? msg.photo[msg.photo.length - 1].file_id : null;
+
     await tg(env, "sendMessage", {
       chat_id: chatId,
-      text: `⏳ মোট <b>${userIds.length}</b> জন ইউজারের কাছে Broadcast পাঠানো শুরু হয়েছে...`,
+      text: `⏳ মোট <b>${userIds.length}</b> জন ইউজারের কাছে ${
+        hasPhoto ? "ফটোসহ " : ""
+      }Broadcast পাঠানো শুরু হয়েছে...`,
       parse_mode: "HTML"
     });
 
     let success = 0;
     let failed = 0;
     for (const uid of userIds) {
-      const res = await tg(env, "sendMessage", {
-        chat_id: uid,
-        text: text,
-        parse_mode: "HTML"
-      });
+      let res;
+      if (hasPhoto) {
+        res = await tg(env, "sendPhoto", {
+          chat_id: uid,
+          photo: photoFileId,
+          caption: text,
+          parse_mode: "HTML"
+        });
+      } else {
+        res = await tg(env, "sendMessage", {
+          chat_id: uid,
+          text: text,
+          parse_mode: "HTML"
+        });
+      }
       if (res.ok) success++;
       else failed++;
     }
